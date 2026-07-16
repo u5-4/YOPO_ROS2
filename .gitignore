@@ -13,4 +13,14 @@ YOPO/saved/*
 dataset/
 yopo_sim/
 
+# ROS 2 / colcon
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
 !YOPO/saved/YOPO_1/

@@ -1,223 +1,228 @@
+# YOPO ROS2
 
-# You Only Plan Once
+基于天津大学空中机器人团队官方
+[YOPO-Simple](https://github.com/TJU-Aerial-Robotics/YOPO/tree/YOPO-Simple)
+移植的 ROS 2 版本。项目保留官方 YOPO 网络、轨迹原语、状态变换、训练方法和预训练权重，
+仅重构 ROS 运行接口与构建方式。
 
-Original Paper: [You Only Plan Once: A Learning-Based One-Stage Planner With Guidance Learning](https://ieeexplore.ieee.org/document/10528860)
+原始论文：
+[You Only Plan Once: A Learning-Based One-Stage Planner With Guidance Learning](https://ieeexplore.ieee.org/document/10528860)
 
-Improvements and Applications: [YOPOv2-Tracker: An End-to-End Agile Tracking and Navigation Framework from Perception to Action](https://arxiv.org/html/2505.06923v1)
+> 当前状态：ROS 2 Humble 接口移植已经完成，并已在 WSL2 完成 `colcon` 构建、
+> 消息生成、官方权重加载和被动模式启动。Jetson CUDA/TensorRT、真实深度相机、
+> 里程计对齐和主动飞行控制属于目标平台部署阶段，不包含在当前 WSL 验收范围内。
 
-Video of the paper: [YouTube](https://youtu.be/m7u1MYIuIn4), [bilibili](https://www.bilibili.com/video/BV15M4m1d7j5)
+## 已完成内容
 
-Some realworld experiment: [YouTube](https://youtu.be/LHvtbKmTwvE), [bilibili](https://www.bilibili.com/video/BV1jBpve5EkP)
+- 将 YOPO 推理节点从 `rospy` 迁移到 `rclpy`。
+- 增加 `ament_python` 包和 ROS 2 launch。
+- 将 `PositionCommand` 转换为独立 ROS 2 `rosidl` 接口。
+- 保留官方 `policy/`、网络结构、轨迹算法和模型权重格式。
+- 深度图支持 `32FC1`（米）和 `16UC1`（毫米）。
+- 深度与里程计订阅使用 ROS 2 SensorDataQoS。
+- 话题、模型、坐标系和运行模式全部改为 ROS 2 参数。
+- PyTorch权重与 TensorRT权重使用独立参数。
+- 增加里程计帧名、接收超时、有限值和四元数基本检查。
+- 默认 `output_enabled: false`，首次部署只进行被动推理。
+- ROS 1 `Controller/Simulator`通过 `COLCON_IGNORE`隔离，不参与 ROS 2构建。
 
-<table>
-  <tr>
-    <td align="center" width="38.5%"><img src="docs/realworld_1.gif" alt="Fig1" width="100%"></td>
-    <td align="center" width="38.5%"><img src="docs/realworld_2.gif" alt="Fig2" width="100%"></td>
-    <td align="center" width="23.0%"><img src="docs/platform.gif" alt="Fig3" width="100%"></td>
-  </tr>
-</table>
+## 数据链
 
-**Faster and Simpler:** The code is greatly simplified and refactored in Python/PyTorch. We also replaced the simulator with our CUDA-accelerated randomized environment, which is faster, lightweight, and boundless. For the stable version consistent with our paper, please refer to the [main](https://github.com/TJU-Aerial-Robotics/YOPO/tree/main) branch.
-
-### Hardware:
-Our drone designed by [@Mioulo](https://github.com/Mioulo) is also open-source. The hardware components are listed in [hardware_list.pdf](hardware/hardware_list.pdf), and the SolidWorks file of carbon fiber frame can be found in [/hardware](hardware/) (complete assembly files are included in the [Release](https://github.com/TJU-Aerial-Robotics/YOPO/releases/tag/hardware)).
-
-## Introduction:
-We propose **a learning-based planner for autonomous navigation in obstacle-dense environments** which integrates (i) perception and mapping, (ii) front-end path searching, and (iii) back-end optimization of classical methods into a single network. 
-
-**Learning-based Planner:** Considering the multi-modal nature of the navigation problem and to avoid local minima around initial values, our approach adopts a set of motion primitives as anchor to cover the searching space, and predicts the offsets and scores of primitives for further improvement (like the one-stage object detector YOLO). 
-
-**Training Strategy:** Compared to giving expert demonstrations as labels in imitation learning or exploring by trial-and-error in reinforcement learning, we directly back-propagate the gradients of trajectory costs (e.g. from ESDF) to the weights of network, which is simple, straightforward, accurate, and sequence-independent (free of online simulator interaction or rendering).
-
-<table>
-    <tr>
-        <td align="center" style="border: none;"><img src="docs/primitive_trajectories.png" alt="Fig1" style="width: 80%;"></td>
-        <td align="center" style="border: none;"><img src="docs/predicted_trajectories.png" alt="Fig2" style="width: 80%;"></td>
-		<td align="center" style="border: none;"><img src="docs/proposed_guidance_learning.png" alt="Fig3" style="width: 100%;"></td>
-    </tr>
-    <tr>
-        <td align="center" style="border: none;">primitive anchors</td>
-        <td align="center" style="border: none;">predicted traj and scores</td>
-		<td align="center" style="border: none;">learning method</td>
-    </tr>
-</table>
-
-
-## Installation
-
-The project was tested with Ubuntu 20.04 and Jetson Orin/Xavier NX. We assume that you have already installed the necessary dependencies such as CUDA, ROS, and Conda.
-
-**1. Clone the Code**
-```
-git clone --depth 1 git@github.com:TJU-Aerial-Robotics/YOPO.git
+```text
+/depth_image (sensor_msgs/Image)
+          +
+/state/odom (nav_msgs/Odometry)
+          +
+/move_base_simple/goal (geometry_msgs/PoseStamped)
+          |
+          v
+     yopo_planner
+          |
+          +--> /yopo_net/*_visual (PointCloud2)
+          |
+          `--> /so3_control/pos_cmd (PositionCommand, 默认不发布)
 ```
 
-**2. Create Virtual Environment**
+网络不会直接输出电机控制量。它预测候选轨迹的终端位置、速度、加速度及代价，
+ROS节点选择最低代价轨迹并生成连续五次多项式参考状态。
 
-I specified the version numbers I used currently to avoid future changes; you can remove them.
-```
-conda create --name yopo python=3.8
-conda activate yopo
-cd YOPO
-pip install -r requirements.txt
-```
-**3. Build Simulator** 
+## 目录结构
 
-Build the controller and dynamics simulator
-```
-conda deactivate
-cd Controller
-catkin_make
-```
-Build the environment and sensors simulator (if CUDA errors occur, please refer to [Simulator_Introduction](Simulator/src/readme.md))
-```
-conda deactivate
-cd Simulator
-catkin_make
-```
-
-## Test the Policy
-
-You can test the policy using pre-trained weights we provide at `YOPO/saved/YOPO_1/epoch50.pth`. 
-
-**1. Start the Controller and Dynamics Simulator** 
-
-For detailed introduction about the controller, please refer to [Controller_Introduction](Controller/src/readme.md)
-```
-cd Controller
-source devel/setup.bash
-roslaunch so3_quadrotor_simulator simulator_attitude_control.launch
-```
-**2. Start the Environment and Sensors Simulator**
-
-For detailed introduction about the simulator, please refer to [Simulator_Introduction](Simulator/src/readme.md). Example of a random forest can be found in [random_forest.png](docs/random_forest.png)
-```
-cd Simulator
-source devel/setup.bash
-rosrun sensor_simulator sensor_simulator_cuda
-```
-
-You can refer to [config.yaml](Simulator/src/config/config.yaml) for modifications of the sensor (e.g., camera and LiDAR parameters) and environment (e.g., scenario type and obstacle density).
-
-**3. Start the YOPO Planner** 
-
-You can refer to [traj_opt.yaml](YOPO/config/traj_opt.yaml) for modification of the flight speed (The given weights are pretrained at 6 m/s and perform smoothly at speeds between 0 - 6 m/s, and more pretrained models are available at [Releases](https://github.com/TJU-Aerial-Robotics/YOPO/releases)).
-
-```
-cd YOPO
-conda activate yopo
-python test_yopo_ros.py --trial=1 --epoch=50
-```
-
-**4. Visualization**
-
-Start the RVIZ to visualize the images and trajectory. 
-```
-cd YOPO
-rviz -d yopo.rviz
-```
-
-Left: Random Forest (maze_type=5); Right: 3D Perlin (maze_type=1).
-<p align="center">
-    <img src="docs/new_env.gif" alt="new_env" />
-</p>
-
-You can click the `2D Nav Goal` on RVIZ as the goal (the map is infinite so the goal is freely), just like the following GIF ( Flightmare Simulator).
-
-<p align="center">
-    <img src="docs/click_in_rviz.gif" alt="click_in_rviz" />
-</p>
-
-
-## Train the Policy
-**1. Data Collection** 
-
-For efficiency, we proactively collect dataset (images, states, and map) by randomly resetting the drone's states (positions and orientations). It only takes 1–2 minutes to collect 100,000 samples, and you only need to collect once.
-```
-cd Simulator
-source devel/setup.bash
-rosrun sensor_simulator dataset_generator
-```
-The data will be saved at `./dataset`:
-```
+```text
 YOPO/
-├── YOPO/
-├── Simulator/
-├── Controller/
-├── dataset/
-```
-You can refer to [config.yaml](Simulator/src/config/config.yaml) for modifications of the sampling state, sensor, and environment. Besides, we use random `vel/acc/goal` for data augmentation, and the distribution can be found in [state_samples](docs/state_samples.png)
-
-**2. Train the Policy**
-```
-cd YOPO/
-conda activate yopo
-python train_yopo.py
-```
-It takes less than 1 hour to train on 100,000 samples for 50 epochs on an RTX 3080 GPU and i9-12900K CPU. Besides, we highly recommend binding the process to P-cores  via `taskset -c 1,2,3,4 python train_yopo.py` if your CPU uses a hybrid architecture with P-cores and E-cores. If everything goes well, the training log is as follows:
-
-```
-cd YOPO/saved
-conda activate yopo
-tensorboard --logdir=./
-```
-<p align="center">
-    <img src="docs/train_log.png" alt="train_log" width="100%"/>
-</p>
-
-Besides, you can refer to [traj_opt.yaml](YOPO/config/traj_opt.yaml) for modifications of trajectory optimization (e.g. the speed and penalties).
-
-
-## TensorRT Deployment
-We highly recommend using TensorRT for acceleration when flying in real world. It only takes 1ms (with ResNet-14 Backbone) to 5ms (with ResNet-18 Backbone) for inference on NVIDIA Orin NX.
-
-**1. Prepare**
-```
-conda activate yopo
-pip install -U nvidia-tensorrt --index-url https://pypi.ngc.nvidia.com
-
-git clone https://github.com/NVIDIA-AI-IOT/torch2trt
-cd torch2trt
-python setup.py install
-```
-**2. PyTorch Model to TensorRT**
-```
-cd YOPO
-conda activate yopo
-python yopo_trt_transfer.py --trial=1 --epoch=50
-```
-**3. TensorRT Inference**
-```
-cd YOPO
-conda activate yopo
-python test_yopo_ros.py --use_tensorrt=1
+|-- YOPO/                         # yopo_planner (ament_python)
+|   |-- policy/                   # 官方网络与轨迹算法
+|   |-- config/
+|   |   |-- traj_opt.yaml         # 官方轨迹参数
+|   |   `-- yopo_runtime.yaml     # ROS 2运行参数
+|   |-- launch/yopo_real.launch.py
+|   |-- test_yopo_ros.py          # ROS 2推理节点
+|   |-- package.xml
+|   `-- setup.py
+|-- ros2_interfaces/
+|   `-- quadrotor_msgs/           # ROS 2 PositionCommand
+|-- Controller/                   # 官方 ROS 1参考代码，不参与 colcon
+`-- Simulator/                    # 官方 ROS 1参考代码，不参与 colcon
 ```
 
-**4. Adapt to Your Platform**
-+ You need to change `env: simulation` at the end of `test_yopo_ros.py` to `env: 435` (this affects the unit of the depth image), and modify the odometry to your own topic (in the NWU frame).
+## 环境
 
-+ Configure your depth camera to match the training configuration (the pre-trained weights use a 16:9 resolution and a 90° FOV; for RealSense, you can set the resolution in ROS-driver file to 480×270).
+当前接口版本已验证：
 
-+ You may want to use the position controller like traditional planners in real flight to make it compatible with your controller. You should change `plan_from_reference: False` to `True` at the end of `test_yopo_ros.py`. You can test the changes in simulation using the position controller: `roslaunch so3_quadrotor_simulator simulator_position_control.launch
-`
-
-**5. Generalization**
-
-We use random training scenes, images, and states to enhance generalization. Policy trained with ground truth depth images can be zero-shot transferred to stereo cameras and unseen scenarios:
-<p align="center">
-    <img src="docs/sim2real.gif" alt="sim2real" />
-</p>
-
-
-## RKNN Deployment
-On the RK3566 clip (only 1 TOPS NPU), after deploying with RKNN and INT8 quantization, inference takes only about 20 ms (backbone: ResNet-14). The update of deployment on RK3566 or RK3588 is coming soon.
-
-## Finally
-We are still working on improving and refactoring the code to improve the readability, reliability, and efficiency. For any technical issues, please feel free to contact me (lqzx1998@tju.edu.cn) 😀 We are very open and enjoy collaboration!
-
-If you find this work useful or interesting, please kindly give us a star ⭐; If our repository supports your academic projects, please cite our paper. Thank you!
-
+```text
+Ubuntu / WSL2
+ROS 2 Humble
+Python 3
+colcon
 ```
+
+ROS依赖：
+
+```bash
+sudo apt update
+sudo apt install -y \
+  python3-colcon-common-extensions \
+  python3-ruamel.yaml \
+  python3-numpy \
+  python3-scipy \
+  python3-opencv \
+  ros-humble-cv-bridge \
+  ros-humble-sensor-msgs-py
+```
+
+PyTorch必须与运行平台匹配。不要在 Jetson上直接安装官方 `requirements.txt`中的
+x86 CUDA 11.8 wheel；Jetson应使用与 JetPack/CUDA对应的 NVIDIA ARM64 PyTorch包。
+
+## 构建
+
+```bash
+git clone https://github.com/u5-4/YOPO_ROS2.git ~/YOPO
+cd ~/YOPO
+
+source /opt/ros/humble/setup.bash
+
+colcon build --symlink-install \
+  --packages-select quadrotor_msgs yopo_planner \
+  --event-handlers console_direct+
+
+source install/setup.bash
+```
+
+验证包与消息：
+
+```bash
+colcon list
+ros2 interface show quadrotor_msgs/msg/PositionCommand
+ros2 pkg executables yopo_planner
+```
+
+预期发现：
+
+```text
+quadrotor_msgs
+yopo_planner yopo_node
+```
+
+## 被动启动
+
+仓库附带的预训练权重位于：
+
+```text
+YOPO/saved/YOPO_1/epoch50.pth
+```
+
+默认参数文件中的控制输出为关闭状态：
+
+```yaml
+output_enabled: false
+```
+
+启动：
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/YOPO/install/setup.bash
+ros2 launch yopo_planner yopo_real.launch.py
+```
+
+正常日志示例：
+
+```text
+YOPO node ready: PASSIVE (control output disabled)
+```
+
+被动模式会加载网络并处理输入，但不会向 `/so3_control/pos_cmd`发布控制参考。
+
+## 主要参数
+
+参数文件：`YOPO/config/yopo_runtime.yaml`
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `weight_path` | 官方 epoch-50 权重 | PyTorch权重路径 |
+| `trt_weight_path` | `yopo_trt.pth` | TensorRT权重路径 |
+| `use_tensorrt` | `false` | 使用 TensorRT |
+| `odom_topic` | `/state/odom` | 世界系里程计 |
+| `depth_topic` | `/depth_image` | 深度图 |
+| `goal_topic` | `/move_base_simple/goal` | 目标点 |
+| `ctrl_topic` | `/so3_control/pos_cmd` | 轨迹控制参考 |
+| `world_frame` | `map` | 期望世界坐标系 |
+| `plan_from_reference` | `true` | 从上一参考状态继续规划 |
+| `output_enabled` | `false` | 是否发布控制参考 |
+| `odom_timeout_sec` | `0.20` | 里程计接收超时 |
+| `pitch_angle_deg` | `0.0` | 相机安装俯仰角 |
+
+## 输入约定
+
+### 深度图
+
+- `32FC1`：单位必须为米。
+- `16UC1`：单位必须为毫米，节点自动除以 1000。
+- 默认有效距离为 `0.04~20 m`。
+- 相机分辨率会缩放到网络输入尺寸 `160x96`。
+
+### 里程计
+
+- `header.frame_id`应与 `world_frame`一致，默认是 `map`。
+- pose必须表示机体在世界系中的状态。
+- 当前规划器将 `twist.twist.linear`解释为世界系线速度。
+- 四元数采用 ROS标准 `xyzw`字段顺序。
+
+## Jetson部署阶段
+
+以下工作应在目标 Jetson上完成，避免在 WSL和 Jetson重复配置两套 CUDA环境：
+
+- 安装与 JetPack匹配的 PyTorch、CUDA和 TensorRT。
+- 在目标 Jetson生成并验证 TensorRT engine。
+- 接入真实 D435i或其他深度相机并完成内外参标定。
+- 验证真实深度 encoding、视场角、频率和时间戳。
+- 接入经过坐标对齐的真实里程计。
+- 测量推理延迟、消息延迟和长时间运行稳定性。
+
+在完成控制器、超时监督和拆桨验证前，应保持：
+
+```yaml
+output_enabled: false
+```
+
+## 当前边界
+
+这个仓库当前提供的是已完成 ROS 2接口迁移的 YOPO规划器，不宣称已经完成具体飞行器的
+主动控制适配。VINS、PX4 external vision、MAVROS、实机控制器和故障恢复监督器属于后续
+系统集成层。
+
+## 训练与算法
+
+训练流程、数据集生成、损失函数和算法说明请参考官方仓库：
+
+- [TJU-Aerial-Robotics/YOPO](https://github.com/TJU-Aerial-Robotics/YOPO)
+- [YOPO-Simple branch](https://github.com/TJU-Aerial-Robotics/YOPO/tree/YOPO-Simple)
+
+## License与引用
+
+本项目继承上游项目许可证。使用本项目时请同时保留官方作者信息并引用原论文：
+
+```bibtex
 @article{YOPO,
   title={You Only Plan Once: A Learning-based One-stage Planner with Guidance Learning},
   author={Lu, Junjie and Zhang, Xuewei and Shen, Hongming and Xu, Liwen and Tian, Bailing},

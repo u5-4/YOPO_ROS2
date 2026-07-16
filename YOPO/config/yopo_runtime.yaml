@@ -1,0 +1,27 @@
+yopo_net:
+  ros__parameters:
+    # The TensorRT engine must be generated on the target Jetson.
+    weight_path: /root/YOPO/YOPO/saved/YOPO_1/epoch50.pth
+    trt_weight_path: /root/YOPO/YOPO/yopo_trt.pth
+    use_tensorrt: false
+
+    odom_topic: /state/odom
+    depth_topic: /depth_image
+    goal_topic: /move_base_simple/goal
+    ctrl_topic: /so3_control/pos_cmd
+    world_frame: map
+
+    goal: [50.0, 0.0, 2.0]
+    pitch_angle_deg: 0.0
+    plan_from_reference: true
+
+    # Safe default: planning and visualization run, control publication does not.
+    output_enabled: false
+    visualize: true
+    verbose: false
+
+    control_dt: 0.02
+    odom_timeout_sec: 0.20
+    arrive_radius: 1.0
+    min_depth_m: 0.04
+    max_depth_m: 20.0
