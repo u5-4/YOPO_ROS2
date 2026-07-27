@@ -1,0 +1,25 @@
+yopo_px4_bridge:
+  ros__parameters:
+    input_topic: /yopo_net/safe_position_command
+    shadow_topic: /yopo_net/px4_setpoint_shadow
+    mavros_output_topic: /mavros/setpoint_position/local
+    odom_topic: /mavros/local_position/odom
+    velocity_local_topic: /mavros/local_position/velocity_local
+    mavros_state_topic: /mavros/state
+    expected_frame: map
+    expected_child_frame: base_link
+    expected_input_node: /yopo_net
+
+    # Safe default: no MAVROS publisher is created.
+    mavros_output_enabled: false
+
+    # Runtime values can only reduce the shared 0.5 m/s absolute ceiling.
+    speed_limit_mps: 0.30
+    acceleration_limit_mps2: 0.30
+    yaw_rate_limit_radps: 0.30
+    publish_rate_hz: 20.0
+    command_timeout_sec: 0.10
+    state_timeout_sec: 0.20
+    mavros_state_timeout_sec: 2.0
+    future_tolerance_sec: 0.02
+    maximum_timer_dt_sec: 0.15

@@ -21,6 +21,14 @@ from quadrotor_msgs.msg import PositionCommand
 from policy.yopo_network import YopoNetwork
 from policy.poly_solver import *
 from policy.state_transform import *
+from runtime_contracts import (
+    ContractViolation,
+    PlannerStateAdapter,
+    SafeCommandLimiter,
+    depth_matches_state,
+    limit_yaw,
+    state_is_fresh,
+)
 
 try:
     from torch2trt import TRTModule
@@ -37,17 +45,28 @@ class YopoNet(Node):
         self.declare_parameter('use_tensorrt', False)
         self.declare_parameter('goal', [50.0, 0.0, 2.0])
         self.declare_parameter('pitch_angle_deg', 0.0)
-        self.declare_parameter('odom_topic', '/state/odom')
+        self.declare_parameter('odom_topic', '/mavros/local_position/odom')
         self.declare_parameter('depth_topic', '/depth_image')
         self.declare_parameter('goal_topic', '/move_base_simple/goal')
-        self.declare_parameter('ctrl_topic', '/so3_control/pos_cmd')
+        self.declare_parameter('ctrl_topic', '/yopo_net/safe_position_command')
         self.declare_parameter('world_frame', 'map')
+        self.declare_parameter('odom_child_frame', 'base_link')
+        self.declare_parameter('odom_profile', 'unconfigured')
         self.declare_parameter('plan_from_reference', True)
         self.declare_parameter('output_enabled', False)
         self.declare_parameter('visualize', True)
         self.declare_parameter('verbose', False)
         self.declare_parameter('control_dt', 0.02)
         self.declare_parameter('odom_timeout_sec', 0.20)
+        self.declare_parameter('max_source_age_sec', 0.20)
+        self.declare_parameter('max_depth_odom_skew_sec', 0.20)
+        self.declare_parameter('future_tolerance_sec', 0.02)
+        self.declare_parameter('quaternion_norm_tolerance', 0.001)
+        self.declare_parameter('prediction_timeout_sec', 0.20)
+        self.declare_parameter('command_speed_limit_mps', 0.30)
+        self.declare_parameter('command_acceleration_limit_mps2', 0.30)
+        self.declare_parameter('command_max_dt_sec', 0.10)
+        self.declare_parameter('command_yaw_rate_limit_radps', 0.30)
         self.declare_parameter('arrive_radius', 1.0)
         self.declare_parameter('min_depth_m', 0.04)
         self.declare_parameter('max_depth_m', 20.0)
@@ -63,7 +82,13 @@ class YopoNet(Node):
         self.verbose = bool(self.get_parameter('verbose').value)
         self.visualize = bool(self.get_parameter('visualize').value)
         self.world_frame = str(self.get_parameter('world_frame').value)
+        self.odom_child_frame = str(self.get_parameter('odom_child_frame').value)
+        self.odom_profile = str(self.get_parameter('odom_profile').value)
         self.odom_timeout_sec = float(self.get_parameter('odom_timeout_sec').value)
+        self.max_depth_odom_skew_sec = float(
+            self.get_parameter('max_depth_odom_skew_sec').value)
+        self.prediction_timeout_sec = float(
+            self.get_parameter('prediction_timeout_sec').value)
         self.arrive_radius = float(self.get_parameter('arrive_radius').value)
         if self.goal.shape != (3,):
             raise ValueError('goal parameter must contain exactly three values')
@@ -79,12 +104,31 @@ class YopoNet(Node):
 
         # variables
         self.bridge = CvBridge()
-        self.odom = Odometry()
-        self.odom_init = False
+        velocity_frames = {
+            'mavros_local_position_2_14_world_velocity': 'world',
+            'standard_odometry_child_velocity': 'body',
+        }
+        if self.odom_profile not in velocity_frames:
+            raise ValueError(
+                'odom_profile must explicitly select a versioned velocity contract')
+        self.state_adapter = PlannerStateAdapter(
+            self.world_frame,
+            self.odom_child_frame,
+            velocity_frames[self.odom_profile],
+            max_source_age_sec=float(
+                self.get_parameter('max_source_age_sec').value),
+            future_tolerance_sec=float(
+                self.get_parameter('future_tolerance_sec').value),
+            quaternion_norm_tolerance=float(
+                self.get_parameter('quaternion_norm_tolerance').value),
+        )
+        self.state = None
         self.last_yaw = 0.0
         self.ctrl_dt = float(self.get_parameter('control_dt').value)
-        if self.ctrl_dt <= 0.0 or self.odom_timeout_sec <= 0.0:
-            raise ValueError('control_dt and odom_timeout_sec must be positive')
+        if (self.ctrl_dt <= 0.0 or self.odom_timeout_sec <= 0.0 or
+                self.max_depth_odom_skew_sec <= 0.0 or
+                self.prediction_timeout_sec <= 0.0):
+            raise ValueError('runtime timing limits must be positive')
         if not 0.0 <= self.min_dis < self.max_dis:
             raise ValueError('depth limits must satisfy 0 <= min_depth_m < max_depth_m')
         self.ctrl_time = None
@@ -97,11 +141,29 @@ class YopoNet(Node):
         self.optimal_poly_y = None
         self.optimal_poly_z = None
         self.lock = Lock()
-        self.last_control_msg = None
-        self.last_odom_received = None
         self.last_stale_warning = None
+        self.last_state_rejection_warning = None
         self.goal_received = False
         self.trajectory_id = 0
+        self.command_speed_limit_mps = float(
+            self.get_parameter('command_speed_limit_mps').value)
+        self.command_acceleration_limit_mps2 = float(
+            self.get_parameter('command_acceleration_limit_mps2').value)
+        self.command_max_dt_sec = float(
+            self.get_parameter('command_max_dt_sec').value)
+        self.command_yaw_rate_limit_radps = float(
+            self.get_parameter('command_yaw_rate_limit_radps').value)
+        self.command_limiter = SafeCommandLimiter(
+            self.command_speed_limit_mps,
+            self.command_acceleration_limit_mps2,
+            self.command_max_dt_sec,
+        )
+        # Validate the compile-time yaw ceiling during startup.
+        limit_yaw(0.0, 0.0, self.ctrl_dt, self.command_yaw_rate_limit_radps)
+        self.command_limiter_initialized = False
+        self.control_fault_latched = False
+        self.last_control_steady_ns = None
+        self.last_prediction_steady_ns = None
         self.state_transform = StateTransform()
         self.lattice_primitive = LatticePrimitive.get_instance()
         self.traj_time = self.lattice_primitive.segment_time
@@ -149,10 +211,13 @@ class YopoNet(Node):
         # ros timer
         self.timer_ctrl = self.create_timer(self.ctrl_dt, self.control_pub)
         mode = 'ACTIVE' if self.output_enabled else 'PASSIVE (control output disabled)'
-        self.get_logger().info(f'YOPO node ready: {mode}; device={self.device}; weight={weight}')
+        self.get_logger().info(
+            f'YOPO node ready: {mode}; device={self.device}; weight={weight}; '
+            f'odom_profile={self.odom_profile}; command_speed_limit_mps='
+            f'{self.command_speed_limit_mps:.3f}')
 
     def callback_set_goal(self, data):
-        if data.header.frame_id and data.header.frame_id != self.world_frame:
+        if data.header.frame_id != self.world_frame:
             self.get_logger().error(
                 f'Rejecting goal in frame "{data.header.frame_id}"; expected "{self.world_frame}"')
             return
@@ -163,65 +228,86 @@ class YopoNet(Node):
             return
         self.goal_received = True
         self.arrive = False
+        self.desire_init = False
+        self.command_limiter_initialized = False
+        self.last_control_steady_ns = None
+        self.last_prediction_steady_ns = None
+        self.ctrl_time = None
         self.get_logger().info(
             f'New goal: ({self.goal[0]:.2f}, {self.goal[1]:.2f}, {self.goal[2]:.2f})')
 
     # the first frame
     def callback_odometry(self, data):
-        if data.header.frame_id and data.header.frame_id != self.world_frame:
-            self.get_logger().error(
-                f'Rejecting odometry in frame "{data.header.frame_id}"; expected "{self.world_frame}"')
-            return
+        now_ros_ns = self.get_clock().now().nanoseconds
+        received_steady_ns = time.monotonic_ns()
         q = data.pose.pose.orientation
-        odom_values = np.array([
-            data.pose.pose.position.x, data.pose.pose.position.y, data.pose.pose.position.z,
-            q.x, q.y, q.z, q.w,
-            data.twist.twist.linear.x, data.twist.twist.linear.y, data.twist.twist.linear.z,
-        ])
-        if not np.isfinite(odom_values).all() or np.linalg.norm(odom_values[3:7]) < 1e-6:
-            self.get_logger().error('Rejecting odometry containing invalid values')
+        stamp_ns = data.header.stamp.sec * 1_000_000_000 + data.header.stamp.nanosec
+        try:
+            state = self.state_adapter.adapt(
+                stamp_ns=stamp_ns,
+                received_steady_ns=received_steady_ns,
+                now_ros_ns=now_ros_ns,
+                parent_frame=data.header.frame_id,
+                child_frame=data.child_frame_id,
+                position=(
+                    data.pose.pose.position.x,
+                    data.pose.pose.position.y,
+                    data.pose.pose.position.z,
+                ),
+                orientation_xyzw=(q.x, q.y, q.z, q.w),
+                linear_velocity=(
+                    data.twist.twist.linear.x,
+                    data.twist.twist.linear.y,
+                    data.twist.twist.linear.z,
+                ),
+            )
+        except ContractViolation as exc:
+            if (self.last_state_rejection_warning is None or
+                    received_steady_ns - self.last_state_rejection_warning >
+                    1_000_000_000):
+                self.get_logger().warning(f'Rejecting odometry: {exc.reason}')
+                self.last_state_rejection_warning = received_steady_ns
             return
-        self.odom = data
-        self.last_odom_received = self.get_clock().now()
-        if not self.desire_init:
-            self.desire_pos = np.array((self.odom.pose.pose.position.x, self.odom.pose.pose.position.y, self.odom.pose.pose.position.z))
-            self.desire_vel = np.array((self.odom.twist.twist.linear.x, self.odom.twist.twist.linear.y, self.odom.twist.twist.linear.z))
-            self.desire_acc = np.array((0.0, 0.0, 0.0))
-            ypr = R.from_quat([self.odom.pose.pose.orientation.x, self.odom.pose.pose.orientation.y,
-                               self.odom.pose.pose.orientation.z, self.odom.pose.pose.orientation.w]).as_euler('ZYX', degrees=False)
-            self.last_yaw = ypr[0]
-        self.odom_init = True
 
-        pos = np.array((self.odom.pose.pose.position.x, self.odom.pose.pose.position.y, self.odom.pose.pose.position.z))
+        self.state = state
+        if not self.desire_init:
+            self.desire_pos = np.asarray(state.position_world, dtype=np.float64)
+            self.desire_vel = np.asarray(state.velocity_world, dtype=np.float64)
+            self.desire_acc = np.array((0.0, 0.0, 0.0))
+            ypr = R.from_quat(state.orientation_world_from_body_xyzw).as_euler(
+                'ZYX', degrees=False)
+            self.last_yaw = ypr[0]
+
+        pos = np.asarray(state.position_world, dtype=np.float64)
         if np.linalg.norm(pos - self.goal) < self.arrive_radius and not self.arrive:
             self.get_logger().info("Arrive!")
             self.arrive = True
 
     def odom_is_fresh(self):
-        if self.last_odom_received is None:
+        return state_is_fresh(self.state, time.monotonic_ns(), self.odom_timeout_sec)
+
+    def prediction_is_fresh(self):
+        if self.last_prediction_steady_ns is None:
             return False
-        age = (self.get_clock().now() - self.last_odom_received).nanoseconds * 1e-9
-        return age <= self.odom_timeout_sec
+        age_ns = time.monotonic_ns() - self.last_prediction_steady_ns
+        return 0 <= age_ns <= int(self.prediction_timeout_sec * 1.0e9)
 
     def process_odom(self):
         # Rwb -> Rwc -> Rcw
-        Rotation_wb = R.from_quat([self.odom.pose.pose.orientation.x, self.odom.pose.pose.orientation.y,
-                                   self.odom.pose.pose.orientation.z, self.odom.pose.pose.orientation.w]).as_matrix()
+        Rotation_wb = R.from_quat(
+            self.state.orientation_world_from_body_xyzw).as_matrix()
         self.Rotation_wc = np.dot(Rotation_wb, self.Rotation_bc)
         Rotation_cw = self.Rotation_wc.T
 
         # vel and acc
-        vel_w = self.desire_vel if self.plan_from_reference else np.array([self.odom.twist.twist.linear.x, self.odom.twist.twist.linear.y, self.odom.twist.twist.linear.z])
+        vel_w = (self.desire_vel if self.plan_from_reference else
+                 np.asarray(self.state.velocity_world, dtype=np.float64))
         vel_c = np.dot(Rotation_cw, vel_w)
         acc_w = self.desire_acc
         acc_c = np.dot(Rotation_cw, acc_w)
 
         # goal_dir
-        current_pos = np.array([
-            self.odom.pose.pose.position.x,
-            self.odom.pose.pose.position.y,
-            self.odom.pose.pose.position.z,
-        ])
+        current_pos = np.asarray(self.state.position_world, dtype=np.float64)
         planning_pos = self.desire_pos if self.plan_from_reference else current_pos
         goal_w = self.goal - planning_pos
         goal_c = np.dot(Rotation_cw, goal_w)
@@ -232,11 +318,15 @@ class YopoNet(Node):
 
     @torch.inference_mode()
     def callback_depth(self, data):
-        if not self.odom_init or not self.odom_is_fresh():
+        depth_stamp_ns = data.header.stamp.sec * 1_000_000_000 + data.header.stamp.nanosec
+        if (not self.odom_is_fresh() or
+                not depth_matches_state(
+                    self.state, depth_stamp_ns, self.max_depth_odom_skew_sec)):
             now = self.get_clock().now()
             if (self.last_stale_warning is None or
                     (now - self.last_stale_warning).nanoseconds > 1_000_000_000):
-                self.get_logger().warning('Skipping depth frame: odometry is missing or stale')
+                self.get_logger().warning(
+                    'Skipping depth frame: odometry is missing, stale, or timestamp-misaligned')
                 self.last_stale_warning = now
             return
 
@@ -296,8 +386,10 @@ class YopoNet(Node):
 
         action_id = np.argmin(score_pred) if self.visualize else 0
         with self.lock:  # Python3.8: threads are scheduled using time slices, add the lock to ensure safety
-            start_pos = self.desire_pos if self.plan_from_reference else np.array((self.odom.pose.pose.position.x, self.odom.pose.pose.position.y, self.odom.pose.pose.position.z))
-            start_vel = self.desire_vel if self.plan_from_reference else np.array((self.odom.twist.twist.linear.x, self.odom.twist.twist.linear.y, self.odom.twist.twist.linear.z))
+            start_pos = (self.desire_pos if self.plan_from_reference else
+                         np.asarray(self.state.position_world, dtype=np.float64))
+            start_vel = (self.desire_vel if self.plan_from_reference else
+                         np.asarray(self.state.velocity_world, dtype=np.float64))
             self.optimal_poly_x = Poly5Solver(start_pos[0], start_vel[0], self.desire_acc[0], endstate_w[action_id, 0, 0] + start_pos[0],
                                               endstate_w[action_id, 0, 1], endstate_w[action_id, 0, 2], self.traj_time)
             self.optimal_poly_y = Poly5Solver(start_pos[1], start_vel[1], self.desire_acc[1], endstate_w[action_id, 1, 0] + start_pos[1],
@@ -306,6 +398,7 @@ class YopoNet(Node):
                                               endstate_w[action_id, 2, 1], endstate_w[action_id, 2, 2], self.traj_time)
             self.ctrl_time = 0.0
             self.trajectory_id += 1
+            self.last_prediction_steady_ns = time.monotonic_ns()
         time4 = time.time()
         self.visualize_trajectory(score_pred, endstate_w)
         time5 = time.time()
@@ -324,49 +417,93 @@ class YopoNet(Node):
                   f"post-process: {1000 * self.time_process / self.count:.2f}ms;"
                   f"visualize-trajectory: {1000 * self.time_visualize / self.count:.2f}ms")
 
+    def latch_control_fault(self, reason):
+        if not self.control_fault_latched:
+            self.get_logger().error(
+                f'Control output latched off until restart: {reason}')
+        self.control_fault_latched = True
+        self.ctrl_time = None
+
+    @staticmethod
+    def set_vector3(output, values):
+        output.x, output.y, output.z = (float(value) for value in values)
+
     def control_pub(self):
         if not self.output_enabled:
             return
-        if not self.goal_received:
+        if not self.goal_received or self.control_fault_latched:
             return
-        if not self.odom_is_fresh():
+        if not self.odom_is_fresh() or not self.prediction_is_fresh():
             self.ctrl_time = None
+            self.desire_init = False
+            self.command_limiter_initialized = False
+            self.last_control_steady_ns = None
             return
-        if self.ctrl_time is None or self.ctrl_time > self.traj_time:
-            return
-        if self.arrive and self.last_control_msg is not None:
-            self.desire_init = False   # ready for next rollout
-            self.last_control_msg.trajectory_flag = self.last_control_msg.TRAJECTORY_STATUS_EMPTY
-            self.ctrl_pub.publish(self.last_control_msg)
-            self.ctrl_time = None
+        if ((self.ctrl_time is None or self.ctrl_time > self.traj_time) and
+                not self.arrive):
             return
 
         with self.lock:  # Python3.8: threads are scheduled using time slices, add the lock to ensure safety and publish frequency
-            self.ctrl_time += self.ctrl_dt
+            now_steady_ns = time.monotonic_ns()
+            dt_sec = self.ctrl_dt
+            if self.last_control_steady_ns is not None:
+                dt_sec = (now_steady_ns - self.last_control_steady_ns) * 1.0e-9
+            self.last_control_steady_ns = now_steady_ns
+
+            if not self.command_limiter_initialized:
+                try:
+                    self.command_limiter.reset(
+                        self.state.position_world, self.state.velocity_world)
+                except ContractViolation as exc:
+                    self.latch_control_fault(exc.reason)
+                    return
+                self.command_limiter_initialized = True
+                dt_sec = self.ctrl_dt
+
             control_msg = PositionCommand()
             control_msg.header.stamp = self.get_clock().now().to_msg()
             control_msg.header.frame_id = self.world_frame
-            control_msg.trajectory_flag = control_msg.TRAJECTORY_STATUS_READY
             control_msg.trajectory_id = self.trajectory_id
-            control_msg.position.x = self.optimal_poly_x.get_position(self.ctrl_time)
-            control_msg.position.y = self.optimal_poly_y.get_position(self.ctrl_time)
-            control_msg.position.z = self.optimal_poly_z.get_position(self.ctrl_time)
-            control_msg.velocity.x = self.optimal_poly_x.get_velocity(self.ctrl_time)
-            control_msg.velocity.y = self.optimal_poly_y.get_velocity(self.ctrl_time)
-            control_msg.velocity.z = self.optimal_poly_z.get_velocity(self.ctrl_time)
-            control_msg.acceleration.x = self.optimal_poly_x.get_acceleration(self.ctrl_time)
-            control_msg.acceleration.y = self.optimal_poly_y.get_acceleration(self.ctrl_time)
-            control_msg.acceleration.z = self.optimal_poly_z.get_acceleration(self.ctrl_time)
-            self.desire_pos = np.array([control_msg.position.x, control_msg.position.y, control_msg.position.z])
-            self.desire_vel = np.array([control_msg.velocity.x, control_msg.velocity.y, control_msg.velocity.z])
-            self.desire_acc = np.array([control_msg.acceleration.x, control_msg.acceleration.y, control_msg.acceleration.z])
-            goal_dir = self.goal - self.desire_pos
-            yaw, yaw_dot = calculate_yaw(self.desire_vel, goal_dir, self.last_yaw, self.ctrl_dt)
+
+            if self.arrive:
+                limited_position = self.command_limiter.position
+                limited_velocity = (0.0, 0.0, 0.0)
+                limited_acceleration = (0.0, 0.0, 0.0)
+                control_msg.trajectory_flag = control_msg.TRAJECTORY_STATUS_COMPLETED
+                yaw, yaw_dot = self.last_yaw, 0.0
+            else:
+                self.ctrl_time = min(self.ctrl_time + dt_sec, self.traj_time)
+                raw_target_position = (
+                    self.optimal_poly_x.get_position(self.ctrl_time),
+                    self.optimal_poly_y.get_position(self.ctrl_time),
+                    self.optimal_poly_z.get_position(self.ctrl_time),
+                )
+                try:
+                    limited = self.command_limiter.step(raw_target_position, dt_sec)
+                except ContractViolation as exc:
+                    self.latch_control_fault(exc.reason)
+                    return
+                limited_position = limited.position
+                limited_velocity = limited.velocity
+                limited_acceleration = limited.acceleration
+                control_msg.trajectory_flag = control_msg.TRAJECTORY_STATUS_READY
+                goal_dir = self.goal - np.asarray(limited_position)
+                raw_yaw, _ = calculate_yaw(
+                    np.asarray(limited_velocity), goal_dir, self.last_yaw, dt_sec)
+                yaw, yaw_dot = limit_yaw(
+                    self.last_yaw, raw_yaw, dt_sec,
+                    self.command_yaw_rate_limit_radps)
+
+            self.set_vector3(control_msg.position, limited_position)
+            self.set_vector3(control_msg.velocity, limited_velocity)
+            self.set_vector3(control_msg.acceleration, limited_acceleration)
+            self.desire_pos = np.asarray(limited_position, dtype=np.float64)
+            self.desire_vel = np.asarray(limited_velocity, dtype=np.float64)
+            self.desire_acc = np.asarray(limited_acceleration, dtype=np.float64)
             self.last_yaw = yaw
             control_msg.yaw = yaw
             control_msg.yaw_dot = yaw_dot
             self.desire_init = True
-            self.last_control_msg = control_msg
             self.ctrl_pub.publish(control_msg)
 
     def process_output(self, endstate_pred, score_pred, return_all_preds=False):
@@ -386,8 +523,10 @@ class YopoNet(Node):
 
     def visualize_trajectory(self, pred_score, pred_endstate):
         dt = self.traj_time / 20.0
-        start_pos = self.desire_pos if self.plan_from_reference else np.array((self.odom.pose.pose.position.x, self.odom.pose.pose.position.y, self.odom.pose.pose.position.z))
-        start_vel = self.desire_vel if self.plan_from_reference else np.array((self.odom.twist.twist.linear.x, self.odom.twist.twist.linear.y, self.odom.twist.twist.linear.z))
+        start_pos = (self.desire_pos if self.plan_from_reference else
+                     np.asarray(self.state.position_world, dtype=np.float64))
+        start_vel = (self.desire_vel if self.plan_from_reference else
+                     np.asarray(self.state.velocity_world, dtype=np.float64))
         # best predicted trajectory
         if self.best_traj_pub.get_subscription_count() > 0:
             t_values = np.arange(0, self.traj_time, dt)

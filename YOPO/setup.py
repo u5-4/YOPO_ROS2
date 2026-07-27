@@ -8,7 +8,7 @@ setup(
     name=package_name,
     version='0.1.0',
     packages=['config', 'policy', 'policy.models'],
-    py_modules=['test_yopo_ros'],
+    py_modules=['test_yopo_ros', 'runtime_contracts'],
     package_data={'config': ['traj_opt.yaml']},
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -27,4 +27,5 @@ setup(
             'yopo_node = test_yopo_ros:main',
         ],
     },
+    tests_require=['pytest'],
 )

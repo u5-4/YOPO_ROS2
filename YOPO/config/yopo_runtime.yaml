@@ -5,11 +5,16 @@ yopo_net:
     trt_weight_path: /root/YOPO/YOPO/yopo_trt.pth
     use_tensorrt: false
 
-    odom_topic: /state/odom
+    odom_topic: /mavros/local_position/odom
     depth_topic: /depth_image
     goal_topic: /move_base_simple/goal
-    ctrl_topic: /so3_control/pos_cmd
+    ctrl_topic: /yopo_net/safe_position_command
     world_frame: map
+    odom_child_frame: base_link
+
+    # This profile must match tools/analyze_mavros_odom_velocity.py for the
+    # deployed MAVROS build. Never infer or silently rotate velocity at runtime.
+    odom_profile: mavros_local_position_2_14_world_velocity
 
     goal: [50.0, 0.0, 2.0]
     pitch_angle_deg: 0.0
@@ -22,6 +27,17 @@ yopo_net:
 
     control_dt: 0.02
     odom_timeout_sec: 0.20
+    max_source_age_sec: 0.20
+    max_depth_odom_skew_sec: 0.20
+    future_tolerance_sec: 0.02
+    quaternion_norm_tolerance: 0.001
+    prediction_timeout_sec: 0.20
+
+    # Runtime values can only reduce the compiled 0.5 m/s absolute ceiling.
+    command_speed_limit_mps: 0.30
+    command_acceleration_limit_mps2: 0.30
+    command_max_dt_sec: 0.10
+    command_yaw_rate_limit_radps: 0.30
     arrive_radius: 1.0
     min_depth_m: 0.04
     max_depth_m: 20.0

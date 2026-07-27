@@ -8,9 +8,9 @@
 原始论文：
 [You Only Plan Once: A Learning-Based One-Stage Planner With Guidance Learning](https://ieeexplore.ieee.org/document/10528860)
 
-> 当前状态：ROS 2 Humble 接口移植已经完成，并已在 WSL2 完成 `colcon` 构建、
-> 消息生成、官方权重加载和被动模式启动。Jetson CUDA/TensorRT、真实深度相机、
-> 里程计对齐和主动飞行控制属于目标平台部署阶段，不包含在当前 WSL 验收范围内。
+> 当前状态：ROS 2 Humble 被动规划已在 Jetson 完成 10 分钟运行验证。
+> MAVROS 状态合同和双重低速限幅已实现，但 PX4 输出默认关闭；必须先完成拆桨
+> shadow 验收、PX4 参数限速和定位来源检查，才能单独批准实际输出。
 
 ## 已完成内容
 
@@ -23,6 +23,10 @@
 - 话题、模型、坐标系和运行模式全部改为 ROS 2 参数。
 - PyTorch权重与 TensorRT权重使用独立参数。
 - 增加里程计帧名、接收超时、有限值和四元数基本检查。
+- 里程计 profile 显式固定 parent/child frame、源时间戳和速度表达语义。
+- 三维控制速度使用向量范数硬限幅，代码层绝对上限为 `0.5 m/s`。
+- 增加 position-only PX4 bridge，使用 PX4 内部位置控制器，不使用 SO3。
+- PX4 bridge 的 MAVROS publisher 默认不存在，shadow 与实际输出分离。
 - 默认 `output_enabled: false`，首次部署只进行被动推理。
 - ROS 1 `Controller/Simulator`通过 `COLCON_IGNORE`隔离，不参与 ROS 2构建。
 
@@ -31,7 +35,7 @@
 ```text
 /depth_image (sensor_msgs/Image)
           +
-/state/odom (nav_msgs/Odometry)
+/mavros/local_position/odom (nav_msgs/Odometry)
           +
 /move_base_simple/goal (geometry_msgs/PoseStamped)
           |
@@ -40,7 +44,14 @@
           |
           +--> /yopo_net/*_visual (PointCloud2)
           |
-          `--> /so3_control/pos_cmd (PositionCommand, 默认不发布)
+          `--> /yopo_net/safe_position_command (默认不发布)
+                         |
+                         v
+                 yopo_px4_bridge
+                    |         |
+                    |         `--> /yopo_net/px4_setpoint_shadow
+                    `--> /mavros/setpoint_position/local
+                         (默认 publisher=0)
 ```
 
 网络不会直接输出电机控制量。它预测候选轨迹的终端位置、速度、加速度及代价，
@@ -61,6 +72,7 @@ YOPO/
 |   `-- setup.py
 |-- ros2_interfaces/
 |   `-- quadrotor_msgs/           # ROS 2 PositionCommand
+|-- yopo_px4_bridge/              # position-only PX4 bridge
 |-- Controller/                   # 官方 ROS 1参考代码，不参与 colcon
 `-- Simulator/                    # 官方 ROS 1参考代码，不参与 colcon
 ```
@@ -96,13 +108,13 @@ x86 CUDA 11.8 wheel；Jetson应使用与 JetPack/CUDA对应的 NVIDIA ARM64 PyTo
 ## 构建
 
 ```bash
-git clone https://github.com/u5-4/YOPO_ROS2.git ~/YOPO
+git clone https://github.com/Aphra-neck/YOPO_ROS2.git ~/YOPO
 cd ~/YOPO
 
 source /opt/ros/humble/setup.bash
 
 colcon build --symlink-install \
-  --packages-select quadrotor_msgs yopo_planner \
+  --packages-select quadrotor_msgs yopo_planner yopo_px4_bridge \
   --event-handlers console_direct+
 
 source install/setup.bash
@@ -151,7 +163,8 @@ ros2 launch yopo_planner yopo_real.launch.py
 YOPO node ready: PASSIVE (control output disabled)
 ```
 
-被动模式会加载网络并处理输入，但不会向 `/so3_control/pos_cmd`发布控制参考。
+被动模式会加载网络并处理输入，但不会向
+`/yopo_net/safe_position_command`发布控制参考。
 
 ## 主要参数
 
@@ -162,14 +175,19 @@ YOPO node ready: PASSIVE (control output disabled)
 | `weight_path` | 官方 epoch-50 权重 | PyTorch权重路径 |
 | `trt_weight_path` | `yopo_trt.pth` | TensorRT权重路径 |
 | `use_tensorrt` | `false` | 使用 TensorRT |
-| `odom_topic` | `/state/odom` | 世界系里程计 |
+| `odom_topic` | `/mavros/local_position/odom` | PX4/MAVROS 本地状态 |
 | `depth_topic` | `/depth_image` | 深度图 |
 | `goal_topic` | `/move_base_simple/goal` | 目标点 |
-| `ctrl_topic` | `/so3_control/pos_cmd` | 轨迹控制参考 |
+| `ctrl_topic` | `/yopo_net/safe_position_command` | 已限速的内部参考 |
 | `world_frame` | `map` | 期望世界坐标系 |
+| `odom_child_frame` | `base_link` | 期望机体 frame |
+| `odom_profile` | MAVROS 2.14 world velocity | 版本化速度合同 |
 | `plan_from_reference` | `true` | 从上一参考状态继续规划 |
 | `output_enabled` | `false` | 是否发布控制参考 |
 | `odom_timeout_sec` | `0.20` | 里程计接收超时 |
+| `max_depth_odom_skew_sec` | `0.20` | 深度与状态最大源时间差 |
+| `command_speed_limit_mps` | `0.30` | 三维速度范数上限 |
+| `command_acceleration_limit_mps2` | `0.30` | 三维加速度范数上限 |
 | `pitch_angle_deg` | `0.0` | 相机安装俯仰角 |
 
 ## 输入约定
@@ -183,10 +201,34 @@ YOPO node ready: PASSIVE (control output disabled)
 
 ### 里程计
 
-- `header.frame_id`应与 `world_frame`一致，默认是 `map`。
+- `header.frame_id`必须为 `map`，`child_frame_id`必须为 `base_link`，空值也拒绝。
 - pose必须表示机体在世界系中的状态。
-- 当前规划器将 `twist.twist.linear`解释为世界系线速度。
+- 速度表达由版本化 `odom_profile`固定，不在运行时猜测。
+- 源时间戳必须非零、严格递增、不过期，深度帧必须与状态时间对齐。
 - 四元数采用 ROS标准 `xyzw`字段顺序。
+
+部署前必须对录包运行：
+
+```bash
+python3 tools/analyze_mavros_odom_velocity.py /path/to/bag_0.db3
+```
+
+输出的 `ODOM_PROFILE` 必须与参数一致；`AMBIGUOUS` 禁止启用控制输出。
+
+## PX4 低速桥
+
+第一阶段只启动 shadow，不创建 MAVROS publisher：
+
+```bash
+ros2 launch yopo_px4_bridge yopo_low_speed_shadow.launch.py \
+  odom_profile:=<录包分析输出的 ODOM_PROFILE>
+```
+
+要求 `/yopo_net/px4_setpoint_shadow` 的相邻位置步进和三维速度均不超过
+`0.30 m/s`。只有使用单独审核的参数文件显式设置
+`mavros_output_enabled: true` 时，bridge 才创建
+`/mavros/setpoint_position/local` publisher。bridge 不解锁、不切换模式，且只有
+PX4 已经处于 `OFFBOARD` 且 armed 时才跟随 YOPO；其他状态只预发送当前位置 hold。
 
 ## Jetson部署阶段
 
@@ -199,7 +241,7 @@ YOPO node ready: PASSIVE (control output disabled)
 - 接入经过坐标对齐的真实里程计。
 - 测量推理延迟、消息延迟和长时间运行稳定性。
 
-在完成控制器、超时监督和拆桨验证前，应保持：
+在完成拆桨 shadow 验证和 PX4 侧速度参数限制前，应保持：
 
 ```yaml
 output_enabled: false
@@ -207,9 +249,9 @@ output_enabled: false
 
 ## 当前边界
 
-这个仓库当前提供的是已完成 ROS 2接口迁移的 YOPO规划器，不宣称已经完成具体飞行器的
-主动控制适配。VINS、PX4 external vision、MAVROS、实机控制器和故障恢复监督器属于后续
-系统集成层。
+当前 bridge 只提供低速 position-only 接口并复用 PX4 内部位置控制器。它不构成飞行
+授权，也不负责解锁、模式切换、起降或定位故障恢复。实际输出仍需要拆桨测试、PX4 参数
+复核和独立批准。
 
 ## 训练与算法
 
