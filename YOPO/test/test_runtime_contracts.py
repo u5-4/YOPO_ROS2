@@ -7,6 +7,7 @@ from runtime_contracts import (
     SafeCommandLimiter,
     depth_matches_state,
     limit_yaw,
+    odom_velocity_to_world,
     rotate_body_to_world,
     state_is_fresh,
     vector_norm,
@@ -121,6 +122,31 @@ class QuaternionTest(unittest.TestCase):
         self.assertAlmostEqual(rotated[0], 0.0, places=12)
         self.assertAlmostEqual(rotated[1], 0.0, places=12)
         self.assertAlmostEqual(rotated[2], 1.0, places=12)
+
+
+class OdomProfileTest(unittest.TestCase):
+
+    def test_standard_odometry_child_velocity_is_rotated_to_world(self):
+        q_yaw_90 = (0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5))
+        velocity = odom_velocity_to_world(
+            'standard_odometry_child_velocity', q_yaw_90, (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(velocity[0], 0.0, places=12)
+        self.assertAlmostEqual(velocity[1], 1.0, places=12)
+        self.assertAlmostEqual(velocity[2], 0.0, places=12)
+
+    def test_world_velocity_profile_is_not_rotated(self):
+        q_yaw_90 = (0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5))
+        velocity = odom_velocity_to_world(
+            'mavros_local_position_2_14_world_velocity',
+            q_yaw_90,
+            (1.0, 0.0, 0.0),
+        )
+        self.assertEqual(velocity, (1.0, 0.0, 0.0))
+
+    def test_unknown_profile_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'versioned velocity contract'):
+            odom_velocity_to_world(
+                'unconfigured', (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0))
 
 
 if __name__ == '__main__':

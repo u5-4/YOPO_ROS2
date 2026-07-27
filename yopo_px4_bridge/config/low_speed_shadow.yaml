@@ -4,7 +4,6 @@ yopo_px4_bridge:
     shadow_topic: /yopo_net/px4_setpoint_shadow
     mavros_output_topic: /mavros/setpoint_position/local
     odom_topic: /mavros/local_position/odom
-    velocity_local_topic: /mavros/local_position/velocity_local
     mavros_state_topic: /mavros/state
     expected_frame: map
     expected_child_frame: base_link

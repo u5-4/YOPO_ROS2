@@ -6,6 +6,10 @@ import math
 
 ABSOLUTE_TRANSLATIONAL_SPEED_LIMIT_MPS = 0.5
 ABSOLUTE_YAW_RATE_LIMIT_RADPS = 0.5
+ODOM_PROFILE_VELOCITY_FRAMES = {
+    'mavros_local_position_2_14_world_velocity': 'world',
+    'standard_odometry_child_velocity': 'body',
+}
 
 
 class ContractViolation(ValueError):
@@ -59,6 +63,21 @@ def rotate_body_to_world(quaternion_xyzw, vector_body):
         vy + qw * ty + qz * tx - qx * tz,
         vz + qw * tz + qx * ty - qy * tx,
     )
+
+
+def velocity_frame_for_odom_profile(profile):
+    try:
+        return ODOM_PROFILE_VELOCITY_FRAMES[str(profile)]
+    except KeyError as exc:
+        raise ValueError(
+            'odom_profile must explicitly select a versioned velocity contract') from exc
+
+
+def odom_velocity_to_world(profile, quaternion_xyzw, linear_velocity):
+    velocity_frame = velocity_frame_for_odom_profile(profile)
+    if velocity_frame == 'body':
+        return rotate_body_to_world(quaternion_xyzw, linear_velocity)
+    return _vector3(linear_velocity, 'INVALID_LINEAR_VELOCITY')
 
 
 @dataclass(frozen=True)

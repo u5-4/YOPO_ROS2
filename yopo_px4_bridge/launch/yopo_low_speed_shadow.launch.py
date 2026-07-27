@@ -53,6 +53,9 @@ def generate_launch_description():
         executable='low_speed_position_bridge',
         name='yopo_px4_bridge',
         output='screen',
-        parameters=[bridge_config, {'mavros_output_enabled': False}],
+        parameters=[bridge_config, {
+            'odom_profile': LaunchConfiguration('odom_profile'),
+            'mavros_output_enabled': False,
+        }],
     )
     return LaunchDescription([weight, odom_profile, planner, bridge])

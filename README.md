@@ -181,7 +181,7 @@ YOPO node ready: PASSIVE (control output disabled)
 | `ctrl_topic` | `/yopo_net/safe_position_command` | 已限速的内部参考 |
 | `world_frame` | `map` | 期望世界坐标系 |
 | `odom_child_frame` | `base_link` | 期望机体 frame |
-| `odom_profile` | MAVROS 2.14 world velocity | 版本化速度合同 |
+| `odom_profile` | 必须显式指定 | planner 与 bridge 共用的版本化速度合同 |
 | `plan_from_reference` | `true` | 从上一参考状态继续规划 |
 | `output_enabled` | `false` | 是否发布控制参考 |
 | `odom_timeout_sec` | `0.20` | 里程计接收超时 |

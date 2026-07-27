@@ -28,6 +28,7 @@ from runtime_contracts import (
     depth_matches_state,
     limit_yaw,
     state_is_fresh,
+    velocity_frame_for_odom_profile,
 )
 
 try:
@@ -104,17 +105,10 @@ class YopoNet(Node):
 
         # variables
         self.bridge = CvBridge()
-        velocity_frames = {
-            'mavros_local_position_2_14_world_velocity': 'world',
-            'standard_odometry_child_velocity': 'body',
-        }
-        if self.odom_profile not in velocity_frames:
-            raise ValueError(
-                'odom_profile must explicitly select a versioned velocity contract')
         self.state_adapter = PlannerStateAdapter(
             self.world_frame,
             self.odom_child_frame,
-            velocity_frames[self.odom_profile],
+            velocity_frame_for_odom_profile(self.odom_profile),
             max_source_age_sec=float(
                 self.get_parameter('max_source_age_sec').value),
             future_tolerance_sec=float(

@@ -2,17 +2,20 @@ import math
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped
 from mavros_msgs.msg import State
 from nav_msgs.msg import Odometry
 from quadrotor_msgs.msg import PositionCommand
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 
 from runtime_contracts import (
     ContractViolation,
     SafeCommandLimiter,
     limit_yaw,
+    odom_velocity_to_world,
     vector_norm,
+    velocity_frame_for_odom_profile,
 )
 
 
@@ -51,8 +54,7 @@ class LowSpeedPositionBridge(Node):
         self.declare_parameter('shadow_topic', '/yopo_net/px4_setpoint_shadow')
         self.declare_parameter('mavros_output_topic', '/mavros/setpoint_position/local')
         self.declare_parameter('odom_topic', '/mavros/local_position/odom')
-        self.declare_parameter(
-            'velocity_local_topic', '/mavros/local_position/velocity_local')
+        self.declare_parameter('odom_profile', 'unconfigured')
         self.declare_parameter('mavros_state_topic', '/mavros/state')
         self.declare_parameter('expected_frame', 'map')
         self.declare_parameter('expected_child_frame', 'base_link')
@@ -76,6 +78,8 @@ class LowSpeedPositionBridge(Node):
             self.get_parameter('expected_child_frame').value)
         self.expected_input_node = str(
             self.get_parameter('expected_input_node').value)
+        self.odom_profile = str(self.get_parameter('odom_profile').value)
+        velocity_frame_for_odom_profile(self.odom_profile)
         self.output_enabled = bool(
             self.get_parameter('mavros_output_enabled').value)
         self.speed_limit = float(self.get_parameter('speed_limit_mps').value)
@@ -109,8 +113,6 @@ class LowSpeedPositionBridge(Node):
         self.odom_received_ns = None
         self.last_odom_stamp_ns = None
         self.local_velocity = None
-        self.velocity_received_ns = None
-        self.last_velocity_stamp_ns = None
         self.connected = False
         self.armed = False
         self.mode = ''
@@ -131,10 +133,7 @@ class LowSpeedPositionBridge(Node):
             PositionCommand, self.input_topic, self.command_callback, 10)
         self.odom_subscription = self.create_subscription(
             Odometry, str(self.get_parameter('odom_topic').value),
-            self.odom_callback, 10)
-        self.velocity_subscription = self.create_subscription(
-            TwistStamped, str(self.get_parameter('velocity_local_topic').value),
-            self.velocity_callback, 10)
+            self.odom_callback, qos_profile_sensor_data)
         self.state_subscription = self.create_subscription(
             State, str(self.get_parameter('mavros_state_topic').value),
             self.state_callback, 10)
@@ -143,7 +142,8 @@ class LowSpeedPositionBridge(Node):
         mode = 'MAVROS_ENABLED' if self.output_enabled else 'SHADOW_ONLY'
         self.get_logger().warning(
             f'PX4 low-speed bridge ready: {mode}; vector_speed_limit='
-            f'{self.speed_limit:.3f} m/s; bridge never arms or changes mode')
+            f'{self.speed_limit:.3f} m/s; odom_profile={self.odom_profile}; '
+            'bridge never arms or changes mode')
 
     def warn(self, reason):
         now = time.monotonic_ns()
@@ -215,32 +215,21 @@ class LowSpeedPositionBridge(Node):
             message.pose.pose.position.z,
         ))
         orientation = normalized_quaternion(message.pose.pose.orientation)
-        if position is None or orientation is None:
-            self.warn('Rejecting bridge odometry: invalid pose')
+        linear_velocity = finite_vector((
+            message.twist.twist.linear.x,
+            message.twist.twist.linear.y,
+            message.twist.twist.linear.z,
+        ))
+        if position is None or orientation is None or linear_velocity is None:
+            self.warn('Rejecting bridge odometry: invalid pose or velocity')
             return
+        world_velocity = odom_velocity_to_world(
+            self.odom_profile, orientation, linear_velocity)
         self.odom_position = position
         self.odom_orientation = orientation
+        self.local_velocity = world_velocity
         self.odom_received_ns = time.monotonic_ns()
         self.last_odom_stamp_ns = stamp
-
-    def velocity_callback(self, message):
-        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-        source_age = self.get_clock().now().nanoseconds - stamp
-        velocity = finite_vector((
-            message.twist.linear.x,
-            message.twist.linear.y,
-            message.twist.linear.z,
-        ))
-        if (message.header.frame_id != self.expected_frame or velocity is None or
-                stamp <= 0 or source_age > self.state_timeout_ns or
-                source_age < -self.future_tolerance_ns or
-                (self.last_velocity_stamp_ns is not None and
-                 stamp <= self.last_velocity_stamp_ns)):
-            self.warn('Rejecting local velocity: frame mismatch or invalid vector')
-            return
-        self.local_velocity = velocity
-        self.velocity_received_ns = time.monotonic_ns()
-        self.last_velocity_stamp_ns = stamp
 
     def state_callback(self, message):
         self.connected = bool(message.connected)
@@ -262,16 +251,15 @@ class LowSpeedPositionBridge(Node):
         publishers = self.get_publishers_info_by_topic(self.output_topic)
         return len(publishers) == 1 and publishers[0].node_name == self.get_name()
 
-    def inputs_are_fresh(self, now_ns):
+    def stale_inputs(self, now_ns):
         stamps = (
-            (self.latest_command_received_ns, self.command_timeout_ns),
-            (self.odom_received_ns, self.state_timeout_ns),
-            (self.velocity_received_ns, self.state_timeout_ns),
-            (self.state_received_ns, self.mavros_state_timeout_ns),
+            ('command', self.latest_command_received_ns, self.command_timeout_ns),
+            ('odometry', self.odom_received_ns, self.state_timeout_ns),
+            ('mavros_state', self.state_received_ns, self.mavros_state_timeout_ns),
         )
-        return all(
-            stamp is not None and 0 <= now_ns - stamp <= timeout
-            for stamp, timeout in stamps
+        return tuple(
+            name for name, stamp, timeout in stamps
+            if stamp is None or not 0 <= now_ns - stamp <= timeout
         )
 
     def reset_following(self):
@@ -298,7 +286,11 @@ class LowSpeedPositionBridge(Node):
 
     def publish_setpoint(self):
         now_ns = time.monotonic_ns()
-        if not self.inputs_are_fresh(now_ns):
+        stale_inputs = self.stale_inputs(now_ns)
+        if stale_inputs:
+            self.warn(
+                'Setpoint blocked: missing/stale inputs: ' +
+                ', '.join(stale_inputs))
             self.reset_following()
             return
         if not self.source_is_unique():
