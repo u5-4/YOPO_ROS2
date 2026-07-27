@@ -5,6 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -24,6 +25,12 @@ def generate_launch_description():
         'odom_profile',
         default_value='unconfigured',
         description='Exact ODOM_PROFILE reported by the rosbag analyzer',
+    )
+    mavros_output = DeclareLaunchArgument(
+        'mavros_output_enabled',
+        default_value='false',
+        choices=['false', 'true'],
+        description='Create the MAVROS position publisher; false is the safe default',
     )
     planner = Node(
         package='yopo_planner',
@@ -55,7 +62,14 @@ def generate_launch_description():
         output='screen',
         parameters=[bridge_config, {
             'odom_profile': LaunchConfiguration('odom_profile'),
-            'mavros_output_enabled': False,
+            'mavros_output_enabled': ParameterValue(
+                LaunchConfiguration('mavros_output_enabled'), value_type=bool),
         }],
     )
-    return LaunchDescription([weight, odom_profile, planner, bridge])
+    return LaunchDescription([
+        weight,
+        odom_profile,
+        mavros_output,
+        planner,
+        bridge,
+    ])

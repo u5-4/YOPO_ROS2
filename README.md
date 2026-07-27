@@ -225,10 +225,21 @@ ros2 launch yopo_px4_bridge yopo_low_speed_shadow.launch.py \
 ```
 
 要求 `/yopo_net/px4_setpoint_shadow` 的相邻位置步进和三维速度均不超过
-`0.30 m/s`。只有使用单独审核的参数文件显式设置
-`mavros_output_enabled: true` 时，bridge 才创建
+`0.30 m/s`。只有显式使用 active 启动入口，将
+`mavros_output_enabled` 设为 `true` 时，bridge 才创建
 `/mavros/setpoint_position/local` publisher。bridge 不解锁、不切换模式，且只有
 PX4 已经处于 `OFFBOARD` 且 armed 时才跟随 YOPO；其他状态只预发送当前位置 hold。
+
+完成 shadow 验收并确认 PX4 侧速度上限后，第二阶段使用名字明确的 active 入口：
+
+```bash
+ros2 launch yopo_px4_bridge yopo_low_speed_active.launch.py \
+  odom_profile:=standard_odometry_child_velocity
+```
+
+active 启动会创建 MAVROS setpoint publisher，但仍不会解锁或切换模式。先在手动模式
+稳定悬停，再向 `/yopo_net/goal` 发布以当前高度计算的新目标；确认当前位置 hold 已连续
+预发送后，才由飞手手动切入 `OFFBOARD`。禁止复用地面 shadow 阶段的目标高度。
 
 ## Jetson部署阶段
 
