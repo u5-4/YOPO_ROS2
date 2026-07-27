@@ -35,6 +35,7 @@ def generate_launch_description():
             'use_tensorrt': False,
             'odom_topic': '/mavros/local_position/odom',
             'depth_topic': '/depth_image',
+            'goal_topic': '/yopo_net/goal',
             'ctrl_topic': '/yopo_net/safe_position_command',
             'world_frame': 'map',
             'odom_child_frame': 'base_link',

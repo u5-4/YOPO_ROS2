@@ -47,7 +47,7 @@ class YopoNet(Node):
         self.declare_parameter('pitch_angle_deg', 0.0)
         self.declare_parameter('odom_topic', '/mavros/local_position/odom')
         self.declare_parameter('depth_topic', '/depth_image')
-        self.declare_parameter('goal_topic', '/move_base_simple/goal')
+        self.declare_parameter('goal_topic', '/yopo_net/goal')
         self.declare_parameter('ctrl_topic', '/yopo_net/safe_position_command')
         self.declare_parameter('world_frame', 'map')
         self.declare_parameter('odom_child_frame', 'base_link')
@@ -164,6 +164,7 @@ class YopoNet(Node):
         self.control_fault_latched = False
         self.last_control_steady_ns = None
         self.last_prediction_steady_ns = None
+        self.safe_command_stream_started = False
         self.state_transform = StateTransform()
         self.lattice_primitive = LatticePrimitive.get_instance()
         self.traj_time = self.lattice_primitive.segment_time
@@ -209,7 +210,8 @@ class YopoNet(Node):
             PoseStamped, self.get_parameter('goal_topic').value, self.callback_set_goal, 10)
 
         # ros timer
-        self.timer_ctrl = self.create_timer(self.ctrl_dt, self.control_pub)
+        self.timer_watchdog = self.create_timer(
+            self.ctrl_dt, self.control_watchdog)
         mode = 'ACTIVE' if self.output_enabled else 'PASSIVE (control output disabled)'
         self.get_logger().info(
             f'YOPO node ready: {mode}; device={self.device}; weight={weight}; '
@@ -232,6 +234,7 @@ class YopoNet(Node):
         self.command_limiter_initialized = False
         self.last_control_steady_ns = None
         self.last_prediction_steady_ns = None
+        self.safe_command_stream_started = False
         self.ctrl_time = None
         self.get_logger().info(
             f'New goal: ({self.goal[0]:.2f}, {self.goal[1]:.2f}, {self.goal[2]:.2f})')
@@ -399,6 +402,10 @@ class YopoNet(Node):
             self.ctrl_time = 0.0
             self.trajectory_id += 1
             self.last_prediction_steady_ns = time.monotonic_ns()
+        # Generate one bounded command for each fresh prediction. The watchdog
+        # timer only resets state after an input outage, so inference load
+        # cannot starve command publication in a single-threaded executor.
+        self.control_pub()
         time4 = time.time()
         self.visualize_trajectory(score_pred, endstate_w)
         time5 = time.time()
@@ -424,6 +431,19 @@ class YopoNet(Node):
         self.control_fault_latched = True
         self.ctrl_time = None
 
+    def reset_control_stream(self):
+        self.ctrl_time = None
+        self.desire_init = False
+        self.command_limiter_initialized = False
+        self.last_control_steady_ns = None
+
+    def control_watchdog(self):
+        if (not self.output_enabled or not self.goal_received or
+                self.control_fault_latched):
+            return
+        if not self.odom_is_fresh() or not self.prediction_is_fresh():
+            self.reset_control_stream()
+
     @staticmethod
     def set_vector3(output, values):
         output.x, output.y, output.z = (float(value) for value in values)
@@ -434,10 +454,7 @@ class YopoNet(Node):
         if not self.goal_received or self.control_fault_latched:
             return
         if not self.odom_is_fresh() or not self.prediction_is_fresh():
-            self.ctrl_time = None
-            self.desire_init = False
-            self.command_limiter_initialized = False
-            self.last_control_steady_ns = None
+            self.reset_control_stream()
             return
         if ((self.ctrl_time is None or self.ctrl_time > self.traj_time) and
                 not self.arrive):
@@ -505,6 +522,10 @@ class YopoNet(Node):
             control_msg.yaw_dot = yaw_dot
             self.desire_init = True
             self.ctrl_pub.publish(control_msg)
+            if not self.safe_command_stream_started:
+                self.get_logger().info(
+                    'Safe command stream started from fresh YOPO predictions')
+                self.safe_command_stream_started = True
 
     def process_output(self, endstate_pred, score_pred, return_all_preds=False):
         endstate_pred = endstate_pred.reshape(9, self.lattice_primitive.traj_num).T

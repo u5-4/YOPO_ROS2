@@ -37,7 +37,7 @@
           +
 /mavros/local_position/odom (nav_msgs/Odometry)
           +
-/move_base_simple/goal (geometry_msgs/PoseStamped)
+/yopo_net/goal (geometry_msgs/PoseStamped)
           |
           v
      yopo_planner
@@ -177,7 +177,7 @@ YOPO node ready: PASSIVE (control output disabled)
 | `use_tensorrt` | `false` | 使用 TensorRT |
 | `odom_topic` | `/mavros/local_position/odom` | PX4/MAVROS 本地状态 |
 | `depth_topic` | `/depth_image` | 深度图 |
-| `goal_topic` | `/move_base_simple/goal` | 目标点 |
+| `goal_topic` | `/yopo_net/goal` | 独立的 YOPO 目标点，避免 MAVROS publisher 冲突 |
 | `ctrl_topic` | `/yopo_net/safe_position_command` | 已限速的内部参考 |
 | `world_frame` | `map` | 期望世界坐标系 |
 | `odom_child_frame` | `base_link` | 期望机体 frame |
